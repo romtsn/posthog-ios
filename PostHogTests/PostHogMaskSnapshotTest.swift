@@ -517,7 +517,7 @@
             var entries: [Scenario] = [
                 Scenario(title: "Masked card with chrome",
                          option: ".postHogMask() on a card (background, circle, photo, text)",
-                         expected: "card black, photo included (SwiftUI text's * rows draw in black over it); label above visible",
+                         expected: "card black, photo included (SwiftUI text's * rows draw in grey over it); label above visible",
                          configure: Self.explicitMasksOnly)
                 {
                     VStack(spacing: 16) {
@@ -593,8 +593,8 @@
                     }
                 },
                 Scenario(title: "Mask over part of a panel",
-                         option: ".postHogMask() Text on a larger coloured panel (partial cover)",
-                         expected: "secret masked inside its extent only; the orange panel and label around it visible",
+                         option: ".postHogMask() Text on a larger coloured panel (enclosing background)",
+                         expected: "secret as * rows on the orange panel, kept under the extent as it encloses it; label visible",
                          configure: Self.explicitMasksOnly)
                 {
                     VStack(spacing: 16) {
@@ -657,6 +657,9 @@
                 }
                 // Its own mirror per scenario, so no text or image cache carries over between scenarios.
                 let mirror = try #require(PostHogGPUMirrorCapture(), "the simulator has no Metal device")
+                // The 1ms production budget lets a slow runner leave later text unread by the first capture, so the
+                // golden frame would still show its bars.
+                mirror.inlineMask.textBudget = .infinity
                 await withCheckedContinuation { continuation in
                     mirror.prewarm(size: window.bounds.size, scale: 1) { continuation.resume() }
                 }
