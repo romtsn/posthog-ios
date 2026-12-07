@@ -1063,6 +1063,8 @@ Opts the current user back into data capture.
 
 This persists the opt-in state, unless opt-out persistence is disabled, and installs integrations that were disabled while opted out. Session replay restarts in a new session if the app wanted it on at `optOut()`: `config.sessionReplay` is enabled or `startSessionRecording()` was called, and `stopSessionRecording()` wasn’t called after. Sampling, linked flags and event triggers apply again to the new session.
 
+A feature flag read while opted out doesn’t send `$feature_flag_called`, and opting in doesn’t send it later. Read the flag again after `optIn()` to record the exposure.
+
 ### `PostHogSDK.optOut()`
 
 ```swift
@@ -3100,6 +3102,8 @@ With Swift Package Manager, this is only available with the `Surveys` package tr
 Default: true
 
 Note: Event triggers will only work with the instance that first enables surveys. In case of multiple instances, please make sure you are capturing events on the instance that has config.surveys = true
+
+The React Native plugin finds this setter at runtime by its Objective-C selector `setSurveys:` to turn off native surveys, so keep the name and `@objc`. A rename makes the plugin silently leave native surveys on.
 
 #### `PostHogConfig.surveysConfig`
 

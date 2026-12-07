@@ -1173,6 +1173,8 @@
             if let textField = view as? UITextField {
                 if isTextFieldSensitive(textField) {
                     maskableWidgets.append(.init(view, in: window))
+                    // an unclipped subview can draw outside the text field's mask
+                    findMaskableWidgets(inSubviewsOf: view, window, &maskableWidgets, maskChildren || view.isNoCapture(), culled)
                     return
                 }
             }
@@ -1409,9 +1411,13 @@
             }
         }
 
-        private func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
+        func prepareScreenshotWireframe(_ window: UIWindow, overrideMaskRects: [CGRect]? = nil) -> RRScreenshotFrame? {
             // this will bail on view controller animations (interactive or not)
             if !window.isVisible() || isAnimatingTransition(window) || window.hasCameraForReplay() {
+                return nil
+            }
+            // The mask walk checks the presentation tree can be read; rects passed in skip it, and the render still reads it.
+            if overrideMaskRects != nil, window.hasUnreadablePresentationForReplay() {
                 return nil
             }
 
@@ -1447,6 +1453,9 @@
             // can land mid-turn, so commit first; at the opportunity there's nothing left to commit.
             if window.layer.containsAppDefinedLayer {
                 CATransaction.flush()
+            }
+            guard !window.hasUnreadablePresentationForReplay() else {
+                return nil
             }
 
             // A cover such as a SwiftUI `fullScreenCover` leaves the screen it hides attached to
@@ -1669,7 +1678,9 @@
         private func isTextViewSensitive(_ view: UITextView) -> Bool {
             // textStorage rather than attributedText, which copies the whole text.
             // A content transition keeps drawing cleared text, as for labels.
-            ((isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
+            // Sensitive types are masked even when empty: autofill can fill them before the frame renders.
+            view.isSensitiveText()
+                || (isTextInputSensitive(view) && (hasText(view.text) || view.layer.animatesContents(outside: [])))
                 || hasSensitiveImageAttachment(view.textStorage)
         }
 
@@ -1678,7 +1689,8 @@
         }
 
         private func isTextFieldSensitive(_ view: UITextField) -> Bool {
-            (isTextInputSensitive(view) || view.isSensitiveText()) && (hasText(view.text) || hasText(view.placeholder))
+            // Masked even when empty: autofill can fill the field after the mask rects are measured but before the frame renders.
+            isTextInputSensitive(view) || view.isSensitiveText()
         }
 
         /// Image attachments in text are drawn by the label or text view itself, with no image view to
@@ -2949,6 +2961,9 @@
             {
                 // Camera first: its layers can trap when presentation() copies them.
                 guard window.isVisible(), !window.hasCameraForReplay(), !isAnimatingTransition(window) else { return .skipped }
+                // `build` commits first. Committing here instead lets the check see the animations it would start.
+                CATransaction.flush()
+                guard !window.hasUnreadablePresentationForReplay() else { return .skipped }
                 guard let frame = mirror.build(window: window, scale: scale) else { return .unbuilt }
                 let maskingGeneration = currentMaskingGeneration
                 let regions = MaskedRegion.deferringRects {
@@ -3391,6 +3406,17 @@
 
     // MARK: - Explicitly masked touches
 
+    extension PostHogReplayIntegration {
+        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
+            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
+            if window.hasCameraForReplay() || window.hasUnreadablePresentationForReplay() {
+                return nil
+            }
+            let location = touch.location(in: window)
+            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
+        }
+    }
+
     private extension PostHogReplayIntegration {
         /// Nil for other phases and for touches in an explicit mask. A touch that began masked stays dropped
         /// through its end, because a handler of its start may have removed or hidden the masked view.
@@ -3415,15 +3441,6 @@
             default:
                 return nil
             }
-        }
-
-        func unmaskedTouch(_ touch: UITouch, in window: UIWindow) -> (phase: UITouch.Phase, location: CGPoint)? {
-            // Presentation-layer reads can trap on camera windows, and no frames are captured there.
-            if window.hasCameraForReplay() {
-                return nil
-            }
-            let location = touch.location(in: window)
-            return isInsideExplicitMask(location, in: window) ? nil : (phase: touch.phase, location: location)
         }
 
         /// Whether `point` lands on a `ph-no-capture` view or a `postHogMask()` region. Masking
@@ -3524,6 +3541,10 @@
         }
 
         private static func isOpaqueCover(_ window: UIWindow, over base: UIWindow) -> Bool {
+            // Failing closed: a window whose presentation can't be read hides what's under it, and its own capture is
+            // skipped. A camera window is never walked: copying its layers traps.
+            if !window.hasCameraForReplay(), window.hasUnreadablePresentationForReplay() { return true }
+            if base.layer.hasUnreadableOwnPresentation { return true }
             guard isUnclippedCover(window, over: base) else { return false }
             if PostHogPresentationCover.hasOpaqueBackground(window) { return true }
             if let root = window.rootViewController?.viewIfLoaded, root.window === window, !root.isHidden,
