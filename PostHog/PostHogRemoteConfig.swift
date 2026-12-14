@@ -15,7 +15,6 @@ class PostHogRemoteConfig {
     private let storage: PostHogStorage
     private let api: PostHogApi
     private let getDefaultPersonProperties: () -> [String: Any]
-    private let featureFlagCalledCallback: ((_ flagKey: String, _ flagValue: Any?) -> Void)?
 
     private let loadingFeatureFlagsLock = NSLock()
     private let featureFlagsLock = NSLock()
@@ -54,6 +53,10 @@ class PostHogRemoteConfig {
     private var loadingRemoteConfig = false
     private var remoteConfig: [String: Any]?
     private var remoteConfigDidFetch: Bool = false
+    // Retry state for a `/config` that failed, e.g. a first launch without network. Unlike
+    // `remoteConfigDidFetch`, which any finished attempt sets, these track success. Guarded by remoteConfigLock.
+    private var remoteConfigLoadedSinceSetup = false
+    private var remoteConfigRetryPending = false
     private var remoteConfigWasCached: Bool = false
     private var featureFlagPayloads: [String: Any]?
     private var requestId: String?
@@ -130,7 +133,6 @@ class PostHogRemoteConfig {
          _ storage: PostHogStorage,
          _ api: PostHogApi,
          _ getDefaultPersonProperties: @escaping () -> [String: Any],
-         _ featureFlagCalledCallback: ((_ flagKey: String, _ flagValue: Any?) -> Void)? = nil,
          currentSessionId: @escaping () -> String? = { nil })
     {
         #if os(iOS)
@@ -140,7 +142,6 @@ class PostHogRemoteConfig {
         self.storage = storage
         self.api = api
         self.getDefaultPersonProperties = getDefaultPersonProperties
-        self.featureFlagCalledCallback = featureFlagCalledCallback
         // Sanitize like every other public [String: Any] input so a non-JSON-serializable value
         // (NaN/Infinity, a custom object) is dropped with a log instead of crashing setup.
         // Then keep only enabled flags (truthy values) and their payloads, matching posthog-js:
@@ -196,33 +197,37 @@ class PostHogRemoteConfig {
         if remoteConfigLock.withLock({
             self.remoteConfig == nil || !self.remoteConfigDidFetch
         }) {
-            dispatchQueue.async {
-                self.reloadRemoteConfig { [weak self] remoteConfig in
-                    guard let self else { return }
+            loadRemoteConfigThenFeatureFlags()
+        }
+    }
 
-                    // if there's no remote config response, skip
-                    guard let remoteConfig else {
-                        hedgeLog("Remote config response is missing, skipping loading flags")
-                        notifyFeatureFlags(nil)
-                        return
-                    }
+    private func loadRemoteConfigThenFeatureFlags() {
+        dispatchQueue.async {
+            self.reloadRemoteConfig { [weak self] remoteConfig in
+                guard let self else { return }
 
-                    // Check if the server explicitly responded with hasFeatureFlags key
-                    if let hasFeatureFlagsBoolValue = remoteConfig[self.hasFeatureFlagsKey] as? Bool, !hasFeatureFlagsBoolValue {
-                        hedgeLog("hasFeatureFlags is false, clearing flags and skipping loading flags")
-                        // Server responded with explicit hasFeatureFlags: false, meaning no active flags on the account
-                        clearFeatureFlags()
-                        // bootstrapped flags are a caller-provided base layer, not server state;
-                        // re-seed them so they stay available until a real /flags response overlays them
-                        seedBootstrapFlagsIfNeeded()
-                        // notify with the served flags (the re-seeded bootstrap base layer), not an
-                        // empty map, so onFeatureFlagsLoaded callbacks match what getFeatureFlag() returns
-                        notifyFeatureFlags(getFeatureFlags())
-                    } else if self.config.preloadFeatureFlags {
-                        // If we reach here, hasFeatureFlags is either true, nil or not a boolean value
-                        // Note: notifyFeatureFlags() will be eventually called inside preloadFeatureFlags()
-                        self.preloadFeatureFlags()
-                    }
+                // if there's no remote config response, skip
+                guard let remoteConfig else {
+                    hedgeLog("Remote config response is missing, skipping loading flags")
+                    notifyFeatureFlags(nil)
+                    return
+                }
+
+                // Check if the server explicitly responded with hasFeatureFlags key
+                if let hasFeatureFlagsBoolValue = remoteConfig[self.hasFeatureFlagsKey] as? Bool, !hasFeatureFlagsBoolValue {
+                    hedgeLog("hasFeatureFlags is false, clearing flags and skipping loading flags")
+                    // Server responded with explicit hasFeatureFlags: false, meaning no active flags on the account
+                    clearFeatureFlags()
+                    // bootstrapped flags are a caller-provided base layer, not server state;
+                    // re-seed them so they stay available until a real /flags response overlays them
+                    seedBootstrapFlagsIfNeeded()
+                    // notify with the served flags (the re-seeded bootstrap base layer), not an
+                    // empty map, so onFeatureFlagsLoaded callbacks match what getFeatureFlag() returns
+                    notifyFeatureFlags(getFeatureFlags())
+                } else if self.config.preloadFeatureFlags {
+                    // If we reach here, hasFeatureFlags is either true, nil or not a boolean value
+                    // Note: notifyFeatureFlags() will be eventually called inside preloadFeatureFlags()
+                    self.preloadFeatureFlags()
                 }
             }
         }
@@ -267,6 +272,7 @@ class PostHogRemoteConfig {
                 // process session replay config
                 #if os(iOS)
                     let featureFlags = self.featureFlagsLock.withLock { self.featureFlags }
+                    // No generation: the project's replay config applies even after a reset().
                     self.processSessionRecordingConfig(config, featureFlags: featureFlags ?? [:])
                 #endif
 
@@ -290,6 +296,12 @@ class PostHogRemoteConfig {
             // re-await a first `/config` it has already fetched.
             self.remoteConfigLock.withLock {
                 self.remoteConfigDidFetch = true
+                if config != nil {
+                    self.remoteConfigLoadedSinceSetup = true
+                    self.remoteConfigRetryPending = false
+                } else if !self.remoteConfigLoadedSinceSetup {
+                    self.remoteConfigRetryPending = true
+                }
             }
             self.loadingRemoteConfigLock.withLock {
                 self.loadingRemoteConfig = false
@@ -359,19 +371,15 @@ class PostHogRemoteConfig {
             guard !Self.isMobileRecordingsQuotaLimited(cachedRemoteConfig) else { return }
 
             let gateConfig = Self.linkedFlagFreeConfig(sessionReplay)
-            let exposure = sessionReplayLock.withLock { () -> (String?, Any?) in
-                let decision = isRecordingActive(featureFlags ?? [:], gateConfig)
-                sessionReplayFlagActive = decision.active
+            sessionReplayLock.withLock {
+                sessionReplayFlagActive = isRecordingActive(featureFlags ?? [:], gateConfig)
                 sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
                 #if os(iOS)
                     recordingSampleRate = parseSampleRate(sessionReplay["sampleRate"])
                     recordingMinimumDuration = parseMinimumDuration(sessionReplay["minimumDurationMilliseconds"])
                     applyTriggerGroupsConfigLocked(sessionReplay)
                 #endif
-                return (decision.flagKey, decision.flagValue)
             }
-            // `$feature_flag_called` reads replay state under this same lock. Report after releasing it.
-            reportLinkedFlagExposure(flagKey: exposure.0, flagValue: exposure.1)
         }
     }
 
@@ -399,16 +407,12 @@ class PostHogRemoteConfig {
         (remoteConfig?["quotaLimited"] as? [String])?.contains("mobile_recordings") ?? false
     }
 
-    private func isRecordingActive(_ featureFlags: [String: Any], _ sessionRecording: [String: Any]) -> (active: Bool, flagKey: String?, flagValue: Any?) {
+    private func isRecordingActive(_ featureFlags: [String: Any], _ sessionRecording: [String: Any]) -> Bool {
         var recordingActive = true
-        var flagKey: String?
-        var flagValue: Any?
 
         // check for boolean flags
         if let linkedFlag = sessionRecording["linkedFlag"] as? String {
             let value = featureFlags[linkedFlag]
-            flagKey = linkedFlag
-            flagValue = value
 
             if let boolValue = value as? Bool {
                 // boolean flag with value
@@ -428,8 +432,6 @@ class PostHogRemoteConfig {
             if let flag, let variant {
                 let value = featureFlags[flag] as? String
                 recordingActive = value == variant
-                flagKey = flag
-                flagValue = value
             } else {
                 // disable recording if the flag does not exist/quota limited
                 recordingActive = false
@@ -441,18 +443,7 @@ class PostHogRemoteConfig {
         // is also a valid check but since we cannot check the value of the flag,
         // we consider session recording is active
 
-        // The caller reports this after releasing `sessionReplayLock`. Capturing
-        // `$feature_flag_called` reads replay state under that lock, and the lock is not recursive.
-        if let flagKey, let flagValue, config.sendFeatureFlagEvent {
-            return (recordingActive, flagKey, flagValue)
-        }
-        return (recordingActive, nil, nil)
-    }
-
-    private func reportLinkedFlagExposure(flagKey: String?, flagValue: Any?) {
-        if let flagKey, let flagValue {
-            featureFlagCalledCallback?(flagKey, flagValue)
-        }
+        return recordingActive
     }
 
     func loadFeatureFlags(
@@ -539,10 +530,12 @@ class PostHogRemoteConfig {
                     }
 
                     // quota-limited /flags carries no config; re-arm from the cached remote config
-                    #if os(iOS)
-                        self.processSessionRecordingConfig(nil, featureFlags: cachedFeatureFlags, generation: generation)
-                    #endif
                     self.processErrorTrackingConfig(nil)
+                    #if os(iOS)
+                        if self.rearmSessionReplayIsStale(featureFlags: cachedFeatureFlags, generation: generation, callback: callback) {
+                            return
+                        }
+                    #endif
 
                     self.notifyFeatureFlagsAndRelease(cachedFeatureFlags, generation: generation)
                     callback?(FeatureFlagsLoadResult(featureFlags: cachedFeatureFlags, lastKnownFeatureFlags: cachedFeatureFlags))
@@ -642,13 +635,9 @@ class PostHogRemoteConfig {
                     return
                 }
 
-                // /flags carries no config; re-arm from the cached remote config. After the commit above,
-                // so the linked flag report reads this response's flags, metadata, and loaded state.
+                // /flags carries no config; re-arm from the cached remote config.
                 #if os(iOS)
-                    self.processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
-                    // The report runs beforeSend, which can call reset().
-                    if self.isStaleFeatureFlagsLoad(generation) {
-                        self.releaseStaleFeatureFlagsLoad(callback: callback)
+                    if self.rearmSessionReplayIsStale(featureFlags: loadedFeatureFlags ?? featureFlags, generation: generation, callback: callback) {
                         return
                     }
                 #endif
@@ -660,6 +649,15 @@ class PostHogRemoteConfig {
     }
 
     #if os(iOS)
+        /// Re-arms replay for a `/flags` load. Returns true when a reset() made the load stale:
+        /// it is then already released, so the caller must return.
+        private func rearmSessionReplayIsStale(featureFlags: [String: Any], generation: Int, callback: ((FeatureFlagsLoadResult) -> Void)?) -> Bool {
+            processSessionRecordingConfig(nil, featureFlags: featureFlags, generation: generation)
+            guard isStaleFeatureFlagsLoad(generation) else { return false }
+            releaseStaleFeatureFlagsLoad(callback: callback)
+            return true
+        }
+
         /// `generation` is the reset generation of the `/flags` load that supplied `featureFlags`. It is
         /// re-checked under `sessionReplayLock`: reset() bumps it before clearing replay state, so a load
         /// that reset() discarded can't apply the previous identity's linked flag to the new one.
@@ -673,8 +671,6 @@ class PostHogRemoteConfig {
                 sessionRecording = false
             }
 
-            var exposureKey: String?
-            var exposureValue: Any?
             if let sessionRecording = sessionRecording as? Bool {
                 sessionReplayLock.withLock {
                     if let generation, isStaleFeatureFlagsLoad(generation) { return }
@@ -688,36 +684,30 @@ class PostHogRemoteConfig {
                 if let endpoint = sessionRecording["endpoint"] as? String {
                     config.snapshotEndpoint = endpoint
                 }
-                let exposure = sessionReplayLock.withLock { () -> (flagKey: String?, flagValue: Any?)? in
-                    if let generation, isStaleFeatureFlagsLoad(generation) { return nil }
-                    return applySessionRecordingConfigLocked(sessionRecording, featureFlags: featureFlags)
+                sessionReplayLock.withLock {
+                    if let generation, isStaleFeatureFlagsLoad(generation) { return }
+                    applySessionRecordingConfigLocked(sessionRecording, featureFlags: featureFlags)
                 }
-                exposureKey = exposure?.flagKey
-                exposureValue = exposure?.flagValue
             }
-            // `$feature_flag_called` reads replay state under sessionReplayLock. Report after releasing it.
-            reportLinkedFlagExposure(flagKey: exposureKey, flagValue: exposureValue)
         }
 
         /// Applies a `sessionRecording` config dict to the in-memory replay state (active flag,
         /// sample rate, minimum duration). The caller must already hold `sessionReplayLock`.
-        /// The linked-flag exposure is returned so the caller can report it after releasing the lock.
-        private func applySessionRecordingConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) -> (flagKey: String?, flagValue: Any?) {
+        private func applySessionRecordingConfigLocked(_ recordingConfig: [String: Any], featureFlags: [String: Any]) {
             let gateConfig = Self.linkedFlagFreeConfig(recordingConfig)
-            let decision = isRecordingActive(featureFlags, gateConfig)
-            sessionReplayFlagActive = decision.active
+            sessionReplayFlagActive = isRecordingActive(featureFlags, gateConfig)
             sessionReplayLinkedFlagConfigured = Self.hasLinkedFlag(gateConfig)
             recordingSampleRate = parseSampleRate(recordingConfig["sampleRate"])
             recordingMinimumDuration = parseMinimumDuration(recordingConfig["minimumDurationMilliseconds"])
             applyTriggerGroupsConfigLocked(recordingConfig)
-            return (decision.flagKey, decision.flagValue)
         }
 
         private func applyTriggerGroupsConfigLocked(_ recordingConfig: [String: Any]) {
             let parsed = parseTriggerGroupsConfig(recordingConfig)
             // Push the groups before publishing them, so a reader that sees v2 in effect never
             // evaluates an evaluator still holding no or stale groups.
-            triggerGroupsEvaluator.onConfig(parsed?.groups ?? [])
+            let groups = parsed?.groups ?? []
+            triggerGroupsEvaluator.onConfig(groups)
             sessionRecordingTriggerGroups = parsed
         }
 
@@ -896,71 +886,6 @@ class PostHogRemoteConfig {
             errorTrackingLock.withLock {
                 autoCaptureExceptions = enabled
             }
-        }
-    }
-
-    /// Parses the `push` slice and records the app_ids that became registerable since the last read,
-    /// so the push handler can re-register a device that was stuck.
-    ///
-    /// A missing key clears the list rather than keeping it: a server that stops sending the key is
-    /// treated as one that never sent it, which means attempt the registration and never silently
-    /// withholds a device from a project that has push.
-    private func processPushConfig(_ data: [String: Any]?) {
-        let appIds = (data?["push"] as? [String: Any])?["appIds"] as? [String]
-
-        pushLock.withLock {
-            // Absent for the comparison means the empty set, not unknown. The first launch that ever
-            // sees the key therefore treats every configured app_id as new, which re-registers a
-            // device that recorded a success while its project had no integration. That costs one
-            // request per device, once, and it is the only way to reach a device whose project was
-            // configured before it updated to a version that reads this key.
-            let previous = Set(pushAppIds ?? [])
-            pushAppIds = appIds
-            let live = Set(appIds ?? [])
-            var newly = live.subtracting(previous)
-            // Upgrade recovery: an older SDK cached the whole remote-config blob including push.appIds,
-            // so preloadPushConfig seeds pushAppIds and the live response shows no transition. A device
-            // stranded by that older SDK would keep its delivered marker forever. The first load after
-            // this gate ships treats every currently-registerable app_id as newly registerable so the
-            // recovery runs once. The migrated flag is persisted only after the marker clear is durable
-            // (see markPushAppIdsMigrated), so a crash in that window re-runs recovery rather than
-            // stranding the device.
-            if storage.getBool(forKey: .pushAppIdsMigrated) != true {
-                newly.formUnion(live)
-            }
-            newlyRegisterablePushAppIds = newly
-        }
-    }
-
-    /// Records that the one-time upgrade recovery has run. Called by the push handler once it has
-    /// durably cleared any delivered marker, so the flag never advances ahead of the recovery.
-    func markPushAppIdsMigrated() {
-        storage.setBool(forKey: .pushAppIdsMigrated, contents: true)
-    }
-
-    private func preloadPushConfig() {
-        let push = remoteConfigLock.withLock {
-            getCachedRemoteConfig()?["push"] as? [String: Any]
-        }
-        if let appIds = push?["appIds"] as? [String] {
-            pushLock.withLock {
-                pushAppIds = appIds
-            }
-        }
-    }
-
-    /// The app_ids this project accepts push registrations for, or nil when no server has told us.
-    func getPushAppIds() -> [String]? {
-        pushLock.withLock { pushAppIds }
-    }
-
-    /// app_ids that became registerable on the most recent /config read, cleared by reading them.
-    /// Draining rather than peeking keeps a device from re-registering on every subsequent load.
-    func consumeNewlyRegisterablePushAppIds() -> Set<String> {
-        pushLock.withLock { () -> Set<String> in
-            let newlyRegisterable = newlyRegisterablePushAppIds
-            newlyRegisterablePushAppIds = []
-            return newlyRegisterable
         }
     }
 
@@ -1681,3 +1606,94 @@ struct FeatureFlagsLoadResult {
         }
     }
 #endif
+
+extension PostHogRemoteConfig {
+    /// Whether a failed `/config` is waiting for `reloadRemoteConfigIfNotLoaded()` to request it again.
+    var hasRemoteConfigRetryPending: Bool {
+        remoteConfigLock.withLock { remoteConfigRetryPending }
+    }
+
+    /// Requests `/config` again if the last request failed and none has succeeded since setup, for
+    /// example a first launch that started without network, so session replay and the rest of the
+    /// remote config still load. Called when the network comes back and when the app becomes active.
+    func reloadRemoteConfigIfNotLoaded() {
+        let shouldRetry = remoteConfigLock.withLock { () -> Bool in
+            guard remoteConfigRetryPending else { return false }
+            remoteConfigRetryPending = false
+            return true
+        }
+        guard shouldRetry else { return }
+
+        hedgeLog("Remote config hasn't loaded since setup, requesting it again.")
+        loadRemoteConfigThenFeatureFlags()
+    }
+}
+
+// MARK: Push config
+
+extension PostHogRemoteConfig {
+    /// Parses the `push` slice and records the app_ids that became registerable since the last read,
+    /// so the push handler can re-register a device that was stuck.
+    ///
+    /// A missing key clears the list rather than keeping it: a server that stops sending the key is
+    /// treated as one that never sent it, which means attempt the registration and never silently
+    /// withholds a device from a project that has push.
+    private func processPushConfig(_ data: [String: Any]?) {
+        let appIds = (data?["push"] as? [String: Any])?["appIds"] as? [String]
+
+        pushLock.withLock {
+            // Absent for the comparison means the empty set, not unknown. The first launch that ever
+            // sees the key therefore treats every configured app_id as new, which re-registers a
+            // device that recorded a success while its project had no integration. That costs one
+            // request per device, once, and it is the only way to reach a device whose project was
+            // configured before it updated to a version that reads this key.
+            let previous = Set(pushAppIds ?? [])
+            pushAppIds = appIds
+            let live = Set(appIds ?? [])
+            var newly = live.subtracting(previous)
+            // Upgrade recovery: an older SDK cached the whole remote-config blob including push.appIds,
+            // so preloadPushConfig seeds pushAppIds and the live response shows no transition. A device
+            // stranded by that older SDK would keep its delivered marker forever. The first load after
+            // this gate ships treats every currently-registerable app_id as newly registerable so the
+            // recovery runs once. The migrated flag is persisted only after the marker clear is durable
+            // (see markPushAppIdsMigrated), so a crash in that window re-runs recovery rather than
+            // stranding the device.
+            if storage.getBool(forKey: .pushAppIdsMigrated) != true {
+                newly.formUnion(live)
+            }
+            newlyRegisterablePushAppIds = newly
+        }
+    }
+
+    /// Records that the one-time upgrade recovery has run. Called by the push handler once it has
+    /// durably cleared any delivered marker, so the flag never advances ahead of the recovery.
+    func markPushAppIdsMigrated() {
+        storage.setBool(forKey: .pushAppIdsMigrated, contents: true)
+    }
+
+    private func preloadPushConfig() {
+        let push = remoteConfigLock.withLock {
+            getCachedRemoteConfig()?["push"] as? [String: Any]
+        }
+        if let appIds = push?["appIds"] as? [String] {
+            pushLock.withLock {
+                pushAppIds = appIds
+            }
+        }
+    }
+
+    /// The app_ids this project accepts push registrations for, or nil when no server has told us.
+    func getPushAppIds() -> [String]? {
+        pushLock.withLock { pushAppIds }
+    }
+
+    /// app_ids that became registerable on the most recent /config read, cleared by reading them.
+    /// Draining rather than peeking keeps a device from re-registering on every subsequent load.
+    func consumeNewlyRegisterablePushAppIds() -> Set<String> {
+        pushLock.withLock { () -> Set<String> in
+            let newlyRegisterable = newlyRegisterablePushAppIds
+            newlyRegisterablePushAppIds = []
+            return newlyRegisterable
+        }
+    }
+}

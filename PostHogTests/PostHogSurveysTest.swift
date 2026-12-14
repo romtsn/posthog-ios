@@ -1263,6 +1263,50 @@
                 #expect(matchedSurveys.map(\.id) == ["active_id"])
             }
 
+            // https://github.com/PostHog/posthog-ios/issues/1177
+            @Test("does not request config or flags when nothing is cached")
+            func doesNotRequestConfigOrFlagsWhenNothingIsCached() async {
+                let sut = getSut(surveys: [activeSurvey])
+
+                for _ in 0 ..< 3 {
+                    let matchedSurveys: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                        sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                    }
+                    #expect(matchedSurveys.isEmpty)
+                }
+
+                #expect(server.configRequestCount == 0)
+                #expect(server.flagsRequests.isEmpty)
+            }
+
+            @Test("uses cached remote config without requesting flags")
+            func usesCachedRemoteConfigWithoutRequestingFlags() async throws {
+                let flaggedSurvey = activeSurvey
+                    .replacingOccurrences(of: "\"active_id\"", with: "\"flagged_id\"")
+                    .replacingOccurrences(
+                        of: "\"start_date\"", with: "\"linked_flag_key\": \"linked-flag-enabled\", \"start_date\""
+                    )
+                try PostHogStorage(postHog.config).setDictionary(
+                    forKey: .remoteConfig, contents: ["surveys": parseSurveys("\(activeSurvey),\(flaggedSurvey)")]
+                )
+                postHog.config.sendFeatureFlagEvent = true
+                let sut = getSut(surveys: [])
+                server.reset(batchCount: 1)
+
+                let matchedSurveys: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                    sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                }
+
+                #expect(matchedSurveys.map(\.id) == ["active_id"])
+                #expect(server.configRequestCount == 0)
+                #expect(server.flagsRequests.isEmpty)
+                postHog.capture("survey-check-complete")
+                postHog.flush()
+                let events = try await getServerEvents(server)
+                #expect(events.contains { $0.event == "survey-check-complete" })
+                #expect(!events.contains { $0.event == "$feature_flag_called" })
+            }
+
             @Test("refreshes cached surveys when remote config loads")
             func refreshesCachedSurveysWhenRemoteConfigLoads() async throws {
                 let refreshedSurvey =
@@ -1659,9 +1703,9 @@
 
             @Test("survey targeting flag reads do not emit usage events", arguments: [
                 "linked_flag_key", "targeting_flag_key", "internal_targeting_flag_key", "feature_flag_keys",
-            ], [true, false])
-            func surveyTargetingFlagsDoNotEmitUsageEvents(field: String, enabled: Bool) async throws {
-                let key = "survey-targeting-test"
+            ], [("survey-targeting-test", true), ("survey-targeting-test", false), ("ordinary-flag", true), ("ordinary-flag", false)])
+            func surveyTargetingFlagsDoNotEmitUsageEvents(field: String, flag: (key: String, enabled: Bool)) async throws {
+                let (key, enabled) = flag
                 server.featureFlags?[key] = enabled
                 var survey = try #require(try parseSurveys(activeSurvey).first)
                 if field == "feature_flag_keys" {
@@ -1687,12 +1731,38 @@
                 #expect(!events.contains { $0.event == "$feature_flag_called" })
             }
 
-            @Test("ordinary linked flags retain usage tracking and variant matching", arguments: [
+            @Test("user read after a survey eligibility read still sends one usage event")
+            func userReadAfterSurveyEligibilityReadStillSends() async throws {
+                let key = "linked-flag"
+                postHog.config.sendFeatureFlagEvent = true
+                server.featureFlags?[key] = true
+                var survey = try #require(try parseSurveys(activeSurvey).first)
+                survey["linked_flag_key"] = key
+                let sut = getSut(surveys: [])
+                sut.updateSurveyCache(sut.decodeSurveys(from: ["surveys": [survey]]), events: [:])
+                await withCheckedContinuation { continuation in
+                    postHog.remoteConfig?.reloadFeatureFlags { _ in continuation.resume() }
+                }
+                server.reset(batchCount: 1)
+
+                let matched: [PostHogSurvey] = await withCheckedContinuation { continuation in
+                    sut.getActiveMatchingSurveys { continuation.resume(returning: $0) }
+                }
+                #expect(matched.map(\.id) == ["active_id"])
+                #expect(postHog.isFeatureEnabled(key))
+                postHog.flush()
+                let events = try await getServerEvents(server)
+                let flagEvents = events.filter { $0.event == "$feature_flag_called" }
+                #expect(flagEvents.count == 1)
+                #expect(flagEvents.first?.properties["$feature_flag"] as? String == key)
+            }
+
+            @Test("linked flags emit no usage events but keep variant matching", arguments: [
                 ("linked-flag", "blue", "blue", true),
                 ("linked-flag", "blue", "red", false),
                 ("my-survey-targeting-flag", "blue", "blue", true),
             ], [true, false])
-            func linkedFlagsRetainUsageTracking(
+            func linkedFlagsEmitNoUsageEventsButKeepVariantMatching(
                 flag: (key: String, value: String, variant: String, matches: Bool),
                 sendEvents: Bool
             ) async throws {
@@ -1715,12 +1785,8 @@
                 postHog.capture("survey-check-complete")
                 postHog.flush()
                 let events = try await getServerEvents(server)
-                let flagEvents = events.filter { $0.event == "$feature_flag_called" }
-                #expect(flagEvents.count == (sendEvents ? 1 : 0))
-                if sendEvents {
-                    #expect(flagEvents.first?.properties["$feature_flag"] as? String == flag.key)
-                    #expect(flagEvents.first?.properties["$feature_flag_response"] as? String == flag.value)
-                }
+                #expect(events.contains { $0.event == "survey-check-complete" })
+                #expect(!events.contains { $0.event == "$feature_flag_called" })
             }
 
             @Test("returns only surveys with enabled feature flags")
@@ -2415,11 +2481,12 @@
                 introScreenDescription: String? = nil,
                 introScreenDescriptionContentType: PostHogSurveyTextContentType? = nil,
                 introScreenButtonText: String? = nil,
-                position: PostHogSurveyAppearancePosition? = nil
+                position: PostHogSurveyAppearancePosition? = nil,
+                skipButtonText: String? = nil
             ) -> PostHogSurveyAppearance {
                 PostHogSurveyAppearance(
                     position: position, fontFamily: nil, backgroundColor: nil,
-                    submitButtonColor: nil, submitButtonText: nil, submitButtonTextColor: nil,
+                    submitButtonColor: nil, submitButtonText: nil, submitButtonTextColor: nil, skipButtonText: skipButtonText,
                     textColor: nil, descriptionTextColor: nil, ratingButtonColor: nil,
                     ratingButtonActiveColor: nil, ratingButtonHoverColor: nil,
                     inputBackground: nil, inputTextColor: nil, whiteLabel: nil,
@@ -2498,6 +2565,26 @@
                 #expect(displaySurvey.appearance?.displayIntroScreen == false)
                 #expect(displaySurvey.appearance?.introScreenHeader == nil)
                 #expect(displaySurvey.appearance?.introScreenButtonText == nil)
+            }
+
+            @Test("maps skipButtonText onto the display survey appearance")
+            func mapsSkipButtonTextToDisplayAppearance() {
+                let survey = PostHogSurvey.testInstance(
+                    name: "skip-mapped",
+                    appearance: makeAppearance(delay: nil, skipButtonText: "Not now")
+                )
+
+                #expect(survey.toDisplaySurvey().appearance?.skipButtonText == "Not now")
+            }
+
+            @Test("leaves skipButtonText nil on the display appearance when missing")
+            func leavesSkipButtonTextNilWhenMissing() {
+                let survey = PostHogSurvey.testInstance(
+                    name: "skip-missing",
+                    appearance: makeAppearance(delay: nil)
+                )
+
+                #expect(survey.toDisplaySurvey().appearance?.skipButtonText == nil)
             }
 
             @Test("maps appearance.position onto the display survey")

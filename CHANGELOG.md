@@ -1,5 +1,108 @@
 ## Next
 
+## 4.5.7
+
+### Patch Changes
+
+- 586e8a3: Swift Package Manager releases now tag the exact version bump commit, even if `main` advances during publishing. No SDK runtime changes.
+
+## 4.5.6
+
+### Patch Changes
+
+- 093fc8c: Survey eligibility checks and session replay's linked flag and trigger group flags no longer capture `$feature_flag_called`. Reads your app makes through `getFeatureFlag`, `isFeatureEnabled`, and `getFeatureFlagResult` still capture it. This stops internal reads from counting as experiment exposures.
+
+## 4.5.5
+
+### Patch Changes
+
+- bbdf74f: Session replay masks screenshots at the upload resolution in one pass instead of masking at native resolution and then resampling, which cuts the off-main-thread cost of each masked screenshot. Masks are rounded out to whole pixels, so they still cover everything they covered before.
+- 4bc61a8: Session replay masking reads layer classes without a lock on the main thread and, within one mask walk, remembers which layers sit under an app-defined layer instead of walking their ancestors again for each masked view.
+
+## 4.5.4
+
+### Patch Changes
+
+- ef7b50c: Session replay finds the `ph-no-capture`, `ph-no-mask` and `ph-no-rageclick` tokens in accessibility identifiers and labels faster, for ASCII and most non-ASCII labels. This cuts main-thread time per masked snapshot on screens with many views. A label that contains a character which case-folds to ASCII letters (such as ß, ı or the Kelvin sign) still uses the full Foundation search. Matching is unchanged.
+- 9ab82bf: GPU session replay capture now renders and reads back each frame off the main thread. The main thread still mirrors and masks the window, then hands the frame off on its next run-loop turn.
+- a8d2958: Session replay checks a view's `ph-no-mask` and `ph-no-capture` tokens with one read and one scan, and the experimental GPU screenshot capture (`screenshotModeGPUCapture`) does less work per layer when it mirrors the window. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- c343fde: The experimental GPU screenshot capture (`screenshotModeGPUCapture`) reuses its walk of the window for the mask walk: for the app-defined layer check, and on iOS 26 for finding the SwiftUI text, image and drawing-group layers to mask. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- af7916b: GPU session replay capture now builds its mirror of the window as plain records and masks those, then makes the layers in one step before the render. Frames stay the same.
+- 93fe706: The experimental GPU screenshot capture (`screenshotModeGPUCapture`) reads layer properties more cheaply when it copies the window: it skips private layer properties a layer doesn't hold, reads sublayers and contents names without converting them to Swift types, and keeps shape paths without copying them. This cuts main-thread time per captured frame. What is captured and masked is unchanged.
+- 1b1171c: Session replay's GPU capture now finds the views to mask from the views its mirror already walked, instead of walking the view tree a second time. A view whose recorded children don't match its subviews is walked as before. This cuts main-thread time per captured frame. What is masked is unchanged.
+- 112a8d6: Session replay's experimental GPU screenshot capture (`screenshotModeGPUCapture`) reads the private layer properties it copies with less work per layer. This cuts main-thread time per captured frame by a few percent on screens with many layers. What is captured and masked is unchanged.
+- be3d788: Session replay's mask walk now answers its class checks for a view (text, image, web view, React Native, SwiftUI and similar types) once per view class and layer class, instead of once per view. This cuts main-thread time per captured frame on both screenshot capture paths. What is masked is unchanged.
+- 70c49e6: Session replay captures on iOS now start just after the app's next display frame is committed, instead of at a time unrelated to the frame. The capture's main-thread work then gets the whole frame interval, which reduces dropped frames on 120 Hz screens. A capture can start up to one frame later than before, and at most 100 ms later when the screen does not update.
+- 9feb9ce: The session replay and surveys run-loop observer no longer reads `UIApplication.applicationState` on every run-loop cycle. It reads the state once when it starts, then follows the app's background and foreground notifications.
+- 88c785f: GPU session replay capture now makes and removes its mirror layers off the main thread, on the queue that renders them. The main thread only records and masks the window.
+
+## 4.5.3
+
+### Patch Changes
+
+- 81ec4a3: Patch security issues in the protobuf-c copy bundled with crash reporting. Decoding a malformed crash report no longer shifts signed integers out of range or computes a sub-message length that can wrap around. Crash reports are encoded exactly as before. The bundled protobuf-c is compiled in under PostHog-prefixed names, so upgrading protobuf-c in your app could not fix this.
+
+## 4.5.2
+
+### Patch Changes
+
+- 5bd38d4: Surveys with partial responses enabled no longer send an in-progress `survey sent` event until a question has an answer, so skipping questions before answering anything sends no event.
+- c07d820: Send session replay touches in batches instead of one `$snapshot` event each. Each event was saved to its own file before upload, so touch-heavy use such as writing with Apple Pencil could push an app past iOS's daily disk-write limit (`MXDiskWriteException`). Batches are sent once touching pauses (0.5 s), at least every 2 seconds while it continues, when the app goes to the background, on `stopSessionRecording()`, and with the next console log or network request. Console logs and network requests are still sent right away, as before, so they don't wait in memory for the batch. Capture is still asynchronous, so a crash immediately after a record can still lose it. Touches still waiting when the session changes are dropped with that session.
+- 3a48a94: Send session replay touches that are still waiting in their batch to the replay queue when the app gets a memory warning, so they are not lost if iOS then ends the app for using too much memory. Out-of-memory kills run no crash handler, so the crash report can't keep them. They are written to disk and uploaded with the next upload, at the latest on the next launch.
+- 83de362: Limit each session replay upload to about 0.9 MB of uncompressed JSON, matching posthog-js. Uploads were capped only by snapshot count, so a batch of screenshots could be too big for the server, be rejected, and be retried in smaller batches. A single snapshot over the limit is still sent, on its own. A flush still sends up to `maxBatchSize` snapshots, as several uploads, and a flush of events or AI events over the request size limit now sends the rest of its batch the same way instead of waiting for the next flush.
+- c4926c7: Keep session replay touches that are still waiting to be sent in the crash report, and send them on the next launch, so the replay of a crash shows the tap that caused it. Touches are kept in memory only, with no extra disk writes, and only while the replay is recording (not while it is held for the minimum duration). They are sent only if the next launch still has session replay and touch capture on. Requires crash autocapture (`errorTrackingConfig.autoCapture`).
+- fb19c7c: Session replay GPU capture now masks a layer whose image an app redraws in place (such as a camera preview or a custom renderer) in full when a postHogMask region covers only part of it, so content that moves out from under the mask is no longer uploaded.
+
+## 4.5.1
+
+### Patch Changes
+
+- 46a6e5f: Surveys no longer request feature flags themselves when remote config is cached and flags aren't, matching Android and React Native. With `preloadFeatureFlags` off, a survey integration installed after remote config loaded, for example after `optIn()`, shows flag-gated surveys only once the app loads flags, for example with `reloadFeatureFlags()`.
+
+## 4.5.0
+
+### Minor Changes
+
+- 8e2a97d: Add the `PostHogAI` library: pass `postHog:` when creating an Apple Foundation Models `LanguageModelSession` to capture its turns as `$ai_generation` events and its tool calls as `$ai_span` events, on iOS 27 and later.
+
+## 4.4.2
+
+### Patch Changes
+
+- 9feb12b: Surveys no longer request `/config` themselves when none is cached. With surveys on, no cache and no network, the SDK requested `/config` and `/flags` in a loop without a pause. Surveys now load when the SDK's own `/config` request succeeds, which it retries when the network comes back or the app becomes active.
+
+## 4.4.1
+
+### Patch Changes
+
+- bd5ebaf: Fix static text and images going blank after the device is locked and unlocked when session replay uses GPU capture: host layers whose drawing a capture shared are redrawn when the app returns to the foreground.
+
+## 4.4.0
+
+### Minor Changes
+
+- 338ac4a: Session replay now reports `$feature_flag_called` for the feature flags in v2 trigger groups, as it already does for the v1 linked flag. On iOS, this applies even when the app does not enable session replay, when the project's replay settings use a feature flag in a trigger group or as the linked flag. This reverses the 4.1.0 behaviour, where trigger groups sent no event. Each flag sends one event per value, whatever the number of groups that use it, and `sendFeatureFlagEvent` can turn it off. Under React Native, the JavaScript SDK now reports the linked flag, so the native SDK sends none for it. A user whose SDK evaluates a group flag now counts as exposed to an experiment on that flag. This adds one event per flag key and value on each app launch. The first report of a launch can carry a cached or bootstrapped value until the `/flags` response arrives.
+
+### Patch Changes
+
+- 017df5d: Prefix the two remaining x86_64-only libwebp symbols (`VP8YuvToRgb32_SSE41`, `VP8YuvToBgr32_SSE41`), which caused duplicate symbol link errors in x86_64 builds (Intel or universal macOS, x86_64 simulators) that also link another static libwebp.
+
+## 4.3.0
+
+### Minor Changes
+
+- d8383b3: Optional survey questions now disable Submit until answered and show a separate Skip button, including on questions that auto-submit. Skip submits the same empty response an empty Submit sent before. The Skip label comes from the new `skipButtonText` appearance field (default "Skip"), is translatable through `translations[lang].skipButtonText`, and is exposed on `PostHogDisplaySurveyAppearance`.
+  
+  UI tests that tap Submit (`posthog.survey.primary-action`) on an unanswered optional question need to tap Skip (`posthog.survey.skip-action`) instead.
+  
+  A whitespace-only "Other" answer no longer enables Submit, and blank text or empty choice lists (including ones a wrapper SDK such as Flutter passes in) are recorded as unanswered, so they no longer appear as responses or mark a dismissed survey as partially completed.
+
+## 4.2.10
+
+### Patch Changes
+
+- ce6276b: Request the remote config again when the network comes back or the app becomes active after the first request failed, so session replay starts on launches that began offline.
+
 ## 4.2.9
 
 ### Patch Changes

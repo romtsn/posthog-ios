@@ -38,13 +38,12 @@ enum PostHogRemoteConfigTest {
 
         func getSut(
             storage: PostHogStorage? = nil,
-            config: PostHogConfig? = nil,
-            featureFlagCalledCallback: ((_ flagKey: String, _ flagValue: Any?) -> Void)? = nil
+            config: PostHogConfig? = nil
         ) -> PostHogRemoteConfig {
             let theConfig = config ?? self.config
             let theStorage = storage ?? PostHogStorage(theConfig)
             let api = PostHogApi(theConfig)
-            return PostHogRemoteConfig(theConfig, theStorage, api, { [:] }, featureFlagCalledCallback)
+            return PostHogRemoteConfig(theConfig, theStorage, api) { [:] }
         }
 
         // async bridges over the SDK's callback-based reload APIs.
@@ -299,6 +298,57 @@ enum PostHogRemoteConfigTest {
             #expect(sut.getFeatureFlag("foo") as? Bool == true)
 
             _ = token // silence read warnings
+        }
+    }
+
+    // https://github.com/PostHog/posthog-android/issues/1037
+    @Suite("Test remote config retry", .resetsGlobalState)
+    class TestRemoteConfigRetry: BaseTestClass {
+        @Test("a failed remote config is requested again")
+        func failedRemoteConfigIsRequestedAgain() async {
+            server.return500 = true
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+            #expect(sut.getRemoteConfig() == nil)
+
+            server.return500 = false
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { sut.getRemoteConfig() != nil }
+
+            #expect(server.configRequestCount == 2)
+            #expect(sut.getRemoteConfig() != nil)
+        }
+
+        @Test("flags listeners hear about every retry outcome")
+        func flagsListenersHearEveryRetryOutcome() async {
+            server.return500 = true
+            server.hasFeatureFlags = false
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+            let lock = NSLock()
+            var notifications = 0
+            let token = sut.onFeatureFlagsLoaded.subscribe { _ in lock.withLock { notifications += 1 } }
+
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { lock.withLock { notifications } == 1 && sut.hasRemoteConfigRetryPending }
+            server.return500 = false
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil { lock.withLock { notifications } == 2 }
+
+            #expect(lock.withLock { notifications } == 2)
+            #expect(server.configRequestCount == 3)
+            _ = token
+        }
+
+        @Test("a loaded remote config is not requested again")
+        func loadedRemoteConfigIsNotRequestedAgain() async {
+            let sut = getSut()
+            await reloadRemoteConfig(sut)
+
+            sut.reloadRemoteConfigIfNotLoaded()
+            await waitUntil(timeout: 0.5) { server.configRequestCount > 1 }
+
+            #expect(server.configRequestCount == 1)
         }
     }
 
@@ -719,166 +769,12 @@ enum PostHogRemoteConfigTest {
                 storage.reset()
             }
 
-            @Test("calls featureFlagCalledCallback when bool linked flag is checked")
-            func callsFeatureFlagCalledCallbackWhenBoolLinkedFlagIsChecked() async {
+            @Test("a flags response dropped by reset() leaves replay inactive")
+            func flagsResponseDroppedByResetLeavesReplayInactive() async {
                 let storage = PostHogStorage(config)
                 defer { storage.reset() }
 
-                var calledFlagKey: String?
-                var calledFlagValue: Any?
-
-                let sut = getSut(storage: storage) { flagKey, flagValue in
-                    calledFlagKey = flagKey
-                    calledFlagValue = flagValue
-                }
-
-                #expect(sut.isSessionReplayFlagActive() == false)
-
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-
-                await reloadConfigThenFlags(sut)
-
-                #expect(sut.isSessionReplayFlagActive() == true)
-                #expect(calledFlagKey != nil)
-                #expect(calledFlagValue != nil)
-            }
-
-            /// `$feature_flag_called` reads replay state under `sessionReplayLock`. That lock is not
-            /// recursive, so the exposure callback has to run after it is released. Asking for the
-            /// flag from another thread only returns while this callback is still on the stack if
-            /// the lock is not held here. A timeout fails the test; it does not wedge the runner.
-            @Test("linked flag callback does not run while sessionReplayLock is held")
-            func linkedFlagCallbackDoesNotRunUnderSessionReplayLock() async {
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                final class Probe {
-                    var sut: PostHogRemoteConfig?
-                    private let lock = NSLock()
-                    private var acquired = 0
-                    private var timedOut = 0
-                    func note(acquiredInTime: Bool) {
-                        lock.withLock {
-                            if acquiredInTime {
-                                acquired += 1
-                            } else {
-                                timedOut += 1
-                            }
-                        }
-                    }
-
-                    var acquiredCount: Int { lock.withLock { acquired } }
-                    var timedOutCount: Int { lock.withLock { timedOut } }
-                }
-                let probe = Probe()
-                let sut = getSut(storage: storage) { _, _ in
-                    let entered = DispatchSemaphore(value: 0)
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        _ = probe.sut?.isSessionReplayFlagActive()
-                        _ = probe.sut?.getRecordingMinimumDuration()
-                        entered.signal()
-                    }
-                    probe.note(acquiredInTime: entered.wait(timeout: .now() + 1) == .success)
-                }
-                probe.sut = sut
-
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-
-                await reloadConfigThenFlags(sut)
-
-                #expect(probe.timedOutCount == 0)
-                #expect(probe.acquiredCount > 0)
-                #expect(sut.isSessionReplayFlagActive() == true)
-            }
-
-            @Test("calls featureFlagCalledCallback when multi variant linked flag is checked")
-            func callsFeatureFlagCalledCallbackWhenMultiVariantLinkedFlagIsChecked() async {
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                var calledFlagKey: String?
-                var calledFlagValue: Any?
-
-                let sut = getSut(storage: storage) { flagKey, flagValue in
-                    calledFlagKey = flagKey
-                    calledFlagValue = flagValue
-                }
-
-                #expect(sut.isSessionReplayFlagActive() == false)
-
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-                server.returnReplayWithMultiVariant = true
-                server.replayVariantName = "recording-platform"
-                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
-
-                await reloadConfigThenFlags(sut)
-
-                #expect(sut.isSessionReplayFlagActive() == true)
-                #expect(calledFlagKey == "recording-platform-check")
-                #expect(calledFlagValue as? String == "web")
-            }
-
-            @Test("linked flag report after a flags response sees the committed flags, not the bootstrap", arguments: [false, true])
-            func linkedFlagReportAfterFlagsResponseSeesCommittedFlags(errorsWhileComputingFlags: Bool) async throws {
-                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
-                config.disableRemoteConfigForTesting = true
-                config.bootstrap = PostHogBootstrapConfig(featureFlags: ["recording-platform-check": "ios"], featureFlagPayloads: nil)
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                struct Report {
-                    let value: String?
-                    let usedBootstrapValue: Bool?
-                    let requestId: String?
-                    let flagId: Int?
-                }
-                var reports: [Report] = []
-                var sut: PostHogRemoteConfig?
-                sut = getSut(storage: storage, config: config) { flagKey, flagValue in
-                    let details = sut?.getFeatureFlagDetails(flagKey) as? [String: Any]
-                    let metadata = details?["metadata"] as? [String: Any]
-                    reports.append(Report(
-                        value: flagValue as? String,
-                        usedBootstrapValue: sut?.getBootstrapCallMetadata(flagKey)?.usedBootstrapValue,
-                        requestId: sut?.lastRequestId,
-                        flagId: metadata?["id"] as? Int
-                    ))
-                }
-                let remoteConfig = try #require(sut)
-
-                server.version = 4
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-                server.returnReplayWithMultiVariant = true
-                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
-                server.errorsWhileComputingFlags = errorsWhileComputingFlags
-
-                await reloadRemoteConfig(remoteConfig)
-                let beforeFlags = try #require(reports.last)
-                #expect(beforeFlags.value == "ios")
-                #expect(beforeFlags.usedBootstrapValue == true)
-
-                await loadFeatureFlags(remoteConfig)
-                let afterFlags = try #require(reports.last)
-                #expect(reports.count == 2)
-                #expect(afterFlags.value == "web")
-                #expect(afterFlags.usedBootstrapValue == false)
-                #expect(afterFlags.requestId == "0f801b5b-0776-42ca-b0f7-8375c95730bf")
-                #expect(afterFlags.flagId == 6)
-            }
-
-            @Test("a flags response dropped by reset() reports no linked flag")
-            func flagsResponseDroppedByResetReportsNoLinkedFlag() async {
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                var reportedValues: [Any?] = []
-                let sut = getSut(storage: storage) { _, flagValue in
-                    reportedValues.append(flagValue)
-                }
+                let sut = getSut(storage: storage)
 
                 server.returnReplay = true
                 server.returnReplayWithVariant = true
@@ -886,7 +782,6 @@ enum PostHogRemoteConfigTest {
                 server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
 
                 await reloadRemoteConfig(sut)
-                #expect(reportedValues.isEmpty)
 
                 server.flagsResponseDelay = 0.3
                 await withCheckedContinuation { continuation in
@@ -896,82 +791,7 @@ enum PostHogRemoteConfigTest {
                     sut.clear()
                 }
 
-                #expect(reportedValues.isEmpty)
                 #expect(sut.isSessionReplayFlagActive() == false)
-            }
-
-            @Test("a reset() during the linked flag report hands the load callback the post-reset result")
-            func resetDuringLinkedFlagReportHandsCallbackPostResetResult() async throws {
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                var sut: PostHogRemoteConfig?
-                var didReset = false
-                sut = getSut(storage: storage) { _, _ in
-                    guard !didReset, let sut else { return }
-                    didReset = true
-                    sut.clear()
-                    self.server.featureFlags = ["post-reset-flag": true]
-                    sut.loadFeatureFlags(distinctId: "newDistinctId", anonymousId: "newAnonymousId", groups: [:])
-                }
-                let remoteConfig = try #require(sut)
-
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-                server.returnReplayWithMultiVariant = true
-                server.replayVariantValue = ["flag": "recording-platform-check", "variant": "web"]
-
-                await reloadRemoteConfig(remoteConfig)
-
-                let result = await withCheckedContinuation { continuation in
-                    remoteConfig.loadFeatureFlags(distinctId: "distinctId", anonymousId: "anonymousId", groups: [:]) { result in
-                        continuation.resume(returning: result)
-                    }
-                }
-
-                #expect(didReset)
-                #expect(result.featureFlags?["post-reset-flag"] as? Bool == true)
-            }
-
-            @Test("does not call featureFlagCalledCallback when sendFeatureFlagEvent is disabled")
-            func doesNotCallFeatureFlagCalledCallbackWhenSendFeatureFlagEventDisabled() async {
-                let config = PostHogConfig(projectToken: testProjectToken, host: "http://localhost:9001")
-                config.sendFeatureFlagEvent = false
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                var callbackInvoked = false
-
-                let sut = getSut(storage: storage, config: config) { _, _ in
-                    callbackInvoked = true
-                }
-
-                server.returnReplay = true
-                server.returnReplayWithVariant = true
-
-                await reloadConfigThenFlags(sut)
-
-                #expect(sut.isSessionReplayFlagActive() == true)
-                #expect(callbackInvoked == false)
-            }
-
-            @Test("does not call featureFlagCalledCallback when no linked flag")
-            func doesNotCallFeatureFlagCalledCallbackWhenNoLinkedFlag() async {
-                let storage = PostHogStorage(config)
-                defer { storage.reset() }
-
-                var callbackInvoked = false
-
-                let sut = getSut(storage: storage) { _, _ in
-                    callbackInvoked = true
-                }
-
-                server.returnReplay = true
-
-                await reloadConfigThenFlags(sut)
-
-                #expect(sut.isSessionReplayFlagActive() == true)
-                #expect(callbackInvoked == false)
             }
 
             @Test("session replay re-arms from cached config after reset")
@@ -1072,6 +892,23 @@ enum PostHogRemoteConfigTest {
                 await loadFeatureFlags(sut)
 
                 #expect(sut.isSessionReplayFlagActive() == false)
+            }
+
+            private func flagGroup(_ id: String, flag: Any) -> [String: Any] {
+                ["id": id, "sampleRate": 1, "conditions": ["matchType": "any", "flag": flag]]
+            }
+
+            @Test("v1 linked flag next to trigger groups does not gate recording")
+            func v1LinkedFlagNextToTriggerGroupsDoesNotGateRecording() async {
+                server.returnReplay = true
+                server.returnReplayWithVariant = true
+                server.sessionRecordingTriggerGroups = [flagGroup("g1", flag: "flag-a")]
+                server.featureFlags = ["flag-a": false]
+                let sut = getSut()
+
+                await reloadConfigThenFlags(sut)
+
+                #expect(sut.isSessionReplayFlagActive() == true)
             }
         }
     #endif
