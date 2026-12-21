@@ -3795,6 +3795,11 @@ let maxRetryDelay = 30.0
         }
     }
 
+    /// Whether `setup` has completed, without logging when it hasn't.
+    var isSetUp: Bool {
+        setupLock.withLock { enabled }
+    }
+
     private func isEnabled() -> Bool {
         let enabled = setupLock.withLock { self.enabled }
         if !enabled {
@@ -4180,6 +4185,17 @@ let maxRetryDelay = 30.0
                 remote: PostHogRemoteMasking.parse(from: remoteConfig?.getRemoteConfig())
             )
             return ["maskAllTextInputs": resolved.maskAllTextInputs, "maskAllImages": resolved.maskAllImages]
+        }
+
+        /// Whether the project's remote config enables network timing capture for session replay
+        /// (`capturePerformance.network_timing`). First-party wrappers that record network samples
+        /// themselves read this, because they turn `captureNetworkTelemetry` off and so install no
+        /// network plugin. Does not read the local `captureNetworkTelemetry` flag.
+        /// Returns false when no remote config is cached.
+        ///
+        /// SPI, not public API: no stability guarantees.
+        @_spi(PostHogInternal) public func isSessionReplayNetworkTimingEnabledRemotely() -> Bool {
+            PostHogSessionReplayNetworkPlugin.isEnabledRemotely(remoteConfig: remoteConfig?.getRemoteConfig())
         }
 
         /// Overrides the minimum duration the replay buffer holds a session for, for first-party wrappers
@@ -4637,6 +4653,9 @@ let maxRetryDelay = 30.0
             guard !installedIntegrations.contains(where: { ObjectIdentifier($0) == id }) else { return }
             guard case .installed = integration.install(self) else { return }
             installedIntegrations.append(integration)
+            // Give it the current crash context and steps, as setup() and optIn() do after installing
+            notifyContextDidChange()
+            notifyExceptionStepsDidChange()
             hedgeLog("Integration \(type(of: integration)) added")
         }
     }

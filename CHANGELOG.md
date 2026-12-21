@@ -1,5 +1,51 @@
 ## Next
 
+## 4.6.1
+
+### Patch Changes
+
+- 4157636: Fix PostHogAI crediting one turn's tokens to the previous turn, or sending a generation without its messages or tool span, when a busy device reports a Foundation Models session's changes late.
+
+## 4.6.0
+
+### Minor Changes
+
+- 9019352: Add `PostHogSDK.captureAppIntent(_:parameters:_:)` to capture App Intent runs as `$app_action_invoked` events.
+
+### Patch Changes
+
+- 2dfd44c: Survey text without a `textColor` (question, description, close button) is no longer invisible when the device is in dark mode; the contrasting text color is now computed for the color scheme the survey is drawn in.
+
+## 4.5.12
+
+### Patch Changes
+
+- e9dd069: Fix unmasked text appearing blurry in GPU session replay recordings.
+
+## 4.5.11
+
+### Patch Changes
+
+- 75953b6: GPU session replay capture now renders an image copied from a view's backing store instead of the live store, so static drawn content such as React Native text and SVG icons no longer goes blank on screen on iOS 27.
+
+## 4.5.10
+
+### Patch Changes
+
+- 8553fac: On iOS 27+, an out-of-memory termination is no longer sent as `$exception` when that process saved no crash context: it never called `setup()` (for example, an app that sets up the SDK only after consent), launched opted out, or had error tracking autocapture off. Previously it was sent with device and SDK properties only. Also, when a live remote config turns on error tracking autocapture after a cached-disabled start, crash reports from that process now carry the current user and properties right away.
+
+## 4.5.9
+
+### Patch Changes
+
+- 51f032d: Fix session replay blacking out content drawn in front of a large masked view, such as a masked full-screen background image or SVG, with the default capture method.
+
+## 4.5.8
+
+### Patch Changes
+
+- 4aba3ff: Add an internal accessor for the remote network timing setting of session replay, for first-party wrappers.
+
 ## 4.5.7
 
 ### Patch Changes
